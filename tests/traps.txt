@@ -1,0 +1,206 @@
+Edits to `projects/traps` that a tool like this can easily get wrong. Same format as `edits.txt`.
+
+#### test returns an error (patched)
+---- top/tests/uses.rs
+-> Result<(), String> { Ok(()) }
+====
+-> Result<(), String> { Err("bad".into()) }
+
+#### no longer panics (patched)
+---- top/tests/uses.rs
+fn panics() { panic!("no"); }
+====
+fn panics() { }
+
+#### panics with other words (patched)
+---- top/tests/uses.rs
+fn overflow() { assert_eq!(square(std::hint::black_box(i32::MAX)), 0); }
+====
+fn overflow() { panic!("other"); }
+
+#### ignored test edited (patched)
+---- top/tests/uses.rs
+panic!("not to be run")
+====
+panic!("still not to be run")
+
+#### test becomes ignored (patched)
+---- top/tests/uses.rs
+#[test]
+fn asked()
+====
+#[test]
+#[ignore]
+fn asked()
+
+#### test no longer ignored (patched)
+---- top/tests/uses.rs
+#[ignore]
+fn slow()
+====
+fn slow()
+
+#### should_panic added (patched)
+---- top/tests/uses.rs
+#[test]
+fn asked()
+====
+#[test]
+#[should_panic]
+fn asked()
+
+#### test exits with success (patched)
+---- top/tests/leaves.rs
+assert_eq!(code, 0);
+====
+std::process::exit(code);
+
+#### test exits with failure (patched)
+---- top/tests/leaves.rs
+let code = 0; assert_eq!(code, 0);
+====
+let code = 3; std::process::exit(code);
+
+#### test aborts (patched)
+---- top/tests/leaves.rs
+assert_eq!(code, 0);
+====
+if code == 0 { std::process::abort() }
+
+#### thread name (patched)
+---- top/tests/uses.rs
+Some("thread")
+====
+Some("main")
+
+#### overflow is still found (patched)
+---- base/src/lib.rs
+{ x * x }
+====
+{ let y = x; y * x }
+
+#### overflow is allowed now (patched)
+---- base/src/lib.rs
+{ x * x }
+====
+{ x.wrapping_mul(x) }
+
+#### operator (patched)
+---- base/src/lib.rs
+Money(self.0 + o.0)
+====
+Money(self.0 - o.0)
+
+#### drop (patched)
+---- base/src/lib.rs
+DROPS.fetch_add(1, SeqCst); }
+====
+DROPS.fetch_add(2, SeqCst); }
+
+#### display (patched)
+---- base/src/lib.rs
+"${}"
+====
+"{} dollars"
+
+#### equality (patched)
+---- base/src/lib.rs
+self.0 == o.0
+====
+self.0 != o.0
+
+#### conversion (patched)
+---- base/src/lib.rs
+{ Money(x) }
+====
+{ Money(x + 1) }
+
+#### function in a table (patched)
+---- base/src/lib.rs
+{ x + 2 }
+====
+{ x + 3 }
+
+#### iterator (patched)
+---- base/src/lib.rs
+self.0 < 4
+====
+self.0 < 5
+
+#### used through a macro (patched)
+---- base/src/lib.rs
+-> i32 { 7 }
+====
+-> i32 { 8 }
+
+#### static of a function keeps its value (patched)
+---- base/src/lib.rs
+    NEXT.fetch_add(1, SeqCst)
+
+====
+    NEXT.fetch_add(2, SeqCst)
+
+
+#### second function uses the same static (patched)
+---- base/src/lib.rs
+DROPS.fetch_add(1, SeqCst); }
+====
+add_drop(); }
+}
+fn add_drop() { DROPS.fetch_add(1, SeqCst);
+
+#### thread local (patched)
+---- base/src/lib.rs
+SEEN.set(SEEN.get() + 1)
+====
+SEEN.set(SEEN.get() + 2)
+
+#### constant used by a type (full)
+---- base/src/lib.rs
+usize { 3 }
+====
+usize { 4 }
+
+#### field type used elsewhere (full)
+---- base/src/lib.rs
+pub struct Wide { pub x: i32 }
+====
+pub struct Wide { pub x: i64 }
+
+#### text file (full)
+---- base/src/words.txt
+forty
+====
+fifty
+
+#### included code (full)
+---- base/src/numbers.in
+2
+====
+5
+
+#### default feature (full)
+---- base/Cargo.toml
+default=[]
+====
+default=["fancy"]
+
+#### body and text file (full)
+---- base/src/lib.rs
+{ x + 2 }
+====
+{ x + 3 }
+---- base/src/words.txt
+forty
+====
+fifty
+
+#### private import behind globs (patched)
+---- base/src/lib.rs
+pub fn f() -> i32 { 1 }
+====
+pub fn f() -> i32 { 2 }
+---- base/src/lib.rs
+let db = 1; db + g()
+====
+let db = 2; db + g()

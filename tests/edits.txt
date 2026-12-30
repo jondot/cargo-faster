@@ -1,0 +1,337 @@
+Edits to `projects/edits`. Each is made alone, and has to give the same test results as `cargo test`.
+`patched` ones must not need a full build, `full` ones do. An empty old text means a new file.
+
+#### body (patched)
+---- core/src/lib.rs
+x * 2 }
+====
+x * 2 + 1 }
+
+#### add fn, used (patched)
+---- core/src/lib.rs
+pub fn double(x: i32) -> i32 { x * 2 }
+====
+fn plus(a: i32) -> i32 { a + 7 }
+pub fn double(x: i32) -> i32 { plus(x) * 2 }
+
+#### add method, used (patched)
+---- core/src/lib.rs
+    pub fn sum(&self) -> i32 { self.x + self.y }
+====
+    fn third(&self) -> i32 { self.y * 3 }
+    pub fn sum(&self) -> i32 { self.x + self.third() }
+
+#### add test (patched)
+---- core/src/lib.rs
+    #[test]
+    fn t_over()
+====
+    #[test]
+    fn t_new() { assert_eq!(double(4), 8); }
+    #[test]
+    fn t_new_bad() { assert_eq!(double(4), 9); }
+    #[test]
+    fn t_over()
+
+#### remove test (patched)
+---- core/src/lib.rs
+    #[test]
+    fn t_over() { assert!(over(11)); assert!(!over(10)); }
+
+====
+
+
+#### rename test (patched)
+---- core/src/lib.rs
+fn t_over
+====
+fn t_over2
+
+#### change signature (patched)
+---- core/src/lib.rs
+pub fn double(x: i32) -> i32 { x * 2 }
+pub fn quad(x: i32) -> i32 { double(double(x)) }
+====
+pub fn double(x: i32, k: i32) -> i32 { x * k }
+pub fn quad(x: i32) -> i32 { double(double(x, 3), 2) }
+---- app/src/lib.rs
+double(x), core
+====
+double(x, 5), core
+
+#### signature, caller broken (patched)
+---- core/src/lib.rs
+pub fn double(x: i32) -> i32 { x * 2 }
+pub fn quad(x: i32) -> i32 { double(double(x)) }
+====
+pub fn double(x: i32, k: i32) -> i32 { x * k }
+pub fn quad(x: i32) -> i32 { double(double(x, 3), 2) }
+
+#### change const (patched)
+---- core/src/lib.rs
+LIMIT: usize = 10
+====
+LIMIT: usize = 12
+
+#### change static (patched)
+---- core/src/lib.rs
+"hello"
+====
+"bye"
+
+#### generic body (patched)
+---- core/src/lib.rs
+if x > m { m = x }
+====
+if x < m { m = x }
+
+#### inline body (patched)
+---- core/src/lib.rs
+x + 1 }
+====
+x + 2 }
+
+#### remove fn (patched)
+---- core/src/lib.rs
+fn unused_helper() -> i32 { 5 }
+
+====
+
+
+#### remove used fn (full)
+---- core/src/lib.rs
+pub fn quad(x: i32) -> i32 { double(double(x)) }
+
+====
+
+
+#### add struct+impl+use (patched)
+---- core/src/shapes.rs
+use crate::Point;
+====
+use crate::Point;
+use std::collections::BTreeMap;
+#[derive(Debug, Clone)]
+pub struct Rect { w: i32, h: i32 }
+impl Rect { pub fn new(w: i32, h: i32) -> Self { Rect { w, h } } }
+impl Area for Rect { fn area(&self) -> i32 { self.w * self.h } }
+---- core/src/shapes.rs
+{ p.x + p.y }
+====
+{ let mut m = BTreeMap::new(); m.insert(1, Rect::new(p.x, p.y)); m[&1].area() }
+
+#### new fn used across crates (patched)
+---- core/src/lib.rs
+pub fn over(
+====
+pub fn triple(x: i32) -> i32 { x * 3 }
+pub fn over(
+---- app/src/lib.rs
+double(x), core
+====
+core_lib::triple(x), core
+
+#### new fn imported across crates (patched)
+---- core/src/lib.rs
+pub fn over(
+====
+pub fn triple(x: i32) -> i32 { x * 3 }
+pub fn over(
+---- app/src/lib.rs
+use core_lib::{double, Point}
+====
+use core_lib::{triple, Point}
+---- app/src/lib.rs
+double(x), core
+====
+triple(x), core
+
+#### new type used across crates (patched)
+---- core/src/lib.rs
+pub fn over(
+====
+#[derive(Debug, Default)]
+pub struct Conf { pub a: i32, b: String }
+impl Conf { pub fn load() -> Self { Conf { a: 40, b: "z".into() } } pub fn b(&self) -> &str { &self.b } }
+pub fn over(
+---- app/src/lib.rs
+{ p.x - 1 }
+====
+{ let c = core_lib::Conf::load(); println!("{:?}{}", c, c.b()); p.x - c.a }
+
+#### new method used across crates (patched)
+---- core/src/lib.rs
+    pub fn sum(
+====
+    pub fn twice(&self) -> i32 { (self.x + self.y) * 2 }
+    pub fn sum(
+---- app/src/lib.rs
+p.sum()
+====
+p.twice()
+
+#### new file module (patched)
+---- app/src/deep/mod.rs
+pub mod inner;
+====
+pub mod inner;
+mod extra;
+---- app/src/deep/mod.rs
+inner::e() + 1
+====
+inner::e() + extra::k()
+---- app/src/deep/extra.rs
+
+====
+pub fn k() -> i32 { super::inner::e() * 2 }
+#[cfg(test)]
+mod tests { #[test] fn t_k() { assert_eq!(super::k(), 8); } }
+
+
+#### integration test added (patched)
+---- app/tests/it.rs
+#[test]
+fn i_deep()
+====
+#[test]
+fn i_new() { common::check(big(&[]), -1); }
+#[test]
+fn i_deep()
+
+#### helper in tests edited (patched)
+---- app/tests/common/mod.rs
+assert_eq!(a, b
+====
+assert_eq!(a, b + 1
+
+#### trait added (patched)
+---- core/src/shapes.rs
+pub struct Square
+====
+pub trait Tag { fn tag(&self) -> &'static str { "t" } }
+impl Tag for Square {}
+pub struct Square
+---- core/src/lib.rs
+double(double(x)) }
+====
+{ use shapes::{Tag, Square}; double(double(x)) + Square(1).tag().len() as i32 } }
+
+#### struct field added (full)
+---- core/src/lib.rs
+pub x: i32, y: i32 }
+====
+pub x: i32, y: i32, z: i32 }
+---- core/src/lib.rs
+Point { x, y } }
+====
+Point { x, y, z: 4 } }
+---- core/src/lib.rs
+self.x + self.y }
+====
+self.x + self.y + self.z }
+
+#### type error (patched)
+---- core/src/lib.rs
+x * 2 }
+====
+"no" }
+
+#### new test module (patched)
+---- app/src/deep/mod.rs
+pub fn d()
+====
+#[cfg(test)]
+mod tests { use super::*; #[test] fn t_d() { assert_eq!(d(), 5); } #[test] fn t_d2() { assert_eq!(d(), 6); } }
+pub fn d()
+
+#### remove test module (patched)
+---- app/src/deep/inner.rs
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_e() { assert_eq!(e(), 4); }
+
+    #[test]
+    fn t_times() { assert_eq!(times(2), 8); }
+}
+
+====
+
+
+#### comment (patched)
+---- core/src/lib.rs
+pub fn over(
+====
+// hello
+
+pub fn over(
+
+#### private signature and its tests, nested file (patched)
+---- app/src/deep/inner.rs
+fn times(n: i32) -> i32 { core_lib::quad(n) }
+pub fn e() -> i32 { times(1) }
+====
+fn times(n: i32, m: i32) -> i32 { core_lib::quad(n) * m }
+pub fn e() -> i32 { times(1, 1) }
+---- app/src/deep/inner.rs
+times(2), 8); }
+====
+times(2, 3), 24); }
+
+    #[test]
+    fn t_more() { assert_eq!(times(1, 2), 9); }
+
+#### test that uses imports named like built-in macros (patched)
+---- app/tests/names.rs
+#[test_case(2)]
+fn doubled(x: i32) { assert_eq!(core_lib::quad(x), 8); }
+====
+#[test_case(3)]
+fn doubled(x: i32) { assert_eq!(core_lib::quad(x), 12); }
+
+#[test_case(4)]
+fn again(x: i32) { assert_eq!(core_lib::quad(x), 9); }
+
+#### a module passes the name on, generic (patched)
+---- core/src/pass.rs
+x.into() + 1 }
+====
+x.into() + 5 }
+
+#### a module passes the name on, signature (patched)
+---- core/src/pass.rs
+pub fn local(x: i32) -> i32 { x + 2 }
+====
+pub fn local(x: impl Into<i64>) -> i32 { x.into() as i32 + 6 }
+
+#### self in a pointer, type may have no size (patched)
+---- core/src/pass.rs
+self.n + 3 }
+====
+self.n + 7 }
+
+#### self in a box, type may have no size (patched)
+---- core/src/pass.rs
+self.n + 4 }
+====
+self.n + 8 }
+
+#### macros from a module in a module, by scope (patched)
+---- core/src/pass.rs
+private!(x) + shared!(x) }
+====
+private!(x) + shared!(x) + 1 }
+
+#### macros from a module in a module, by path (patched)
+---- core/src/pass.rs
+shared!(x) * 2 }
+====
+shared!(x) * 3 }
+
+#### macros from a module in a module, by path through another module (patched)
+---- core/src/pass.rs
+shared!(x) * 3 }
+====
+shared!(x) * 4 }

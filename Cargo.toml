@@ -1,0 +1,37 @@
+[package]
+name = "cargo-faster"
+version = "0.1.0"
+edition = "2024"
+description = "Faster edit-and-test and edit-and-run cycles for existing Rust projects"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/jondot/cargo-faster"
+keywords = ["cargo", "testing", "hot-reload", "compile-time"]
+categories = ["development-tools::cargo-plugins", "development-tools::testing"]
+exclude = [".github"]
+
+[[bin]]
+name = "cargo-faster"
+path = "src/main.rs"
+
+[[bin]]
+name = "faster-rustc"
+path = "src/bin/faster_rustc.rs"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+object = { version = "0.37", default-features = false, features = ["read", "std"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
+
+[profile.release]
+debug = 0
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[workspace]

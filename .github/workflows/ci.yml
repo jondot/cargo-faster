@@ -1,0 +1,13 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml names the compiler and the parts it needs.
+      - run: rustup toolchain install
+      - run: cargo test --locked
+      - run: cargo install --path . --locked && cargo faster --version

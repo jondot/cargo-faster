@@ -1,0 +1,231 @@
+Edits to `projects/edits`. `cargo faster check` has to agree with `cargo check --tests` on each.
+`patched` ones must not need a full check, `full` ones do.
+
+#### type error (patched)
+---- core/src/lib.rs
+x * 2 }
+====
+"no" }
+
+#### borrow error (patched)
+---- core/src/lib.rs
+    let mut it = v.iter().copied();
+====
+    let s = String::new(); drop(s); let _ = s.len();
+    let mut it = v.iter().copied();
+
+#### unknown name (full)
+---- core/src/lib.rs
+x * 2 }
+====
+nothing(x) }
+
+#### generic body (patched)
+---- core/src/lib.rs
+if x > m { m = x }
+====
+if x >= m { m = x }
+
+#### generic body error (patched)
+---- core/src/lib.rs
+if x > m { m = x }
+====
+if x > m { m = 5u8 }
+
+#### inline body (patched)
+---- core/src/lib.rs
+x + 1 }
+====
+x + 2 }
+
+#### unused variable (patched)
+---- core/src/lib.rs
+x * 2 }
+====
+let zz = 5; x * 2 }
+
+#### unused mut and result (patched)
+---- core/src/lib.rs
+x * 2 }
+====
+let mut zz = x; Err::<i32, i32>(zz); zz * 2 }
+
+#### overflow (patched)
+---- core/src/lib.rs
+x * 2 }
+====
+x + 255u8 as i32 + (i32::MAX + 1) }
+
+#### allowed by the function (patched)
+---- core/src/lib.rs
+pub fn double(x: i32) -> i32 { x * 2 }
+====
+#[allow(unused_variables)]
+pub fn double(x: i32) -> i32 { let zz = 5; x * 2 }
+
+#### denied by the function (patched)
+---- core/src/lib.rs
+pub fn double(x: i32) -> i32 { x * 2 }
+====
+#[deny(unused_variables)]
+pub fn double(x: i32) -> i32 { let zz = 5; x * 2 }
+
+#### signature, caller not changed (patched)
+---- core/src/lib.rs
+pub fn double(x: i32) -> i32 { x * 2 }
+====
+pub fn double(x: i64) -> i64 { x * 2 }
+
+#### method signature, caller not changed (patched)
+---- core/src/lib.rs
+pub fn sum(&self) -> i32 { self.x + self.y }
+====
+pub fn sum(&self, k: i32) -> i32 { self.x + self.y + k }
+
+#### new function, not used (patched)
+---- core/src/lib.rs
+fn unused_helper() -> i32 { 5 }
+====
+fn unused_helper() -> i32 { 5 }
+pub fn another() -> i32 { let q = 1; 5 }
+
+#### error in a test (patched)
+---- core/src/lib.rs
+assert_eq!(quad(3), 12);
+====
+assert_eq!(quad(3), "12");
+
+#### warning in a test (patched)
+---- core/src/lib.rs
+assert_eq!(quad(3), 12);
+====
+let unused = 4; assert_eq!(quad(3), 12);
+
+#### crate denies (full)
+---- core/src/lib.rs
+use std::fmt;
+====
+#![deny(unused_variables)]
+use std::fmt;
+---- core/src/lib.rs
+x * 2 }
+====
+let zz = 5; x * 2 }
+
+#### field type (full)
+---- core/src/lib.rs
+pub struct Point { pub x: i32,
+====
+pub struct Point { pub x: i64,
+
+#### syntax error (patched)
+---- core/src/lib.rs
+x * 2 }
+====
+x * }
+
+#### deny on a function only (full)
+---- core/src/lib.rs
+pub fn double(x: i32)
+====
+#[deny(unused_variables)]
+pub fn double(x: i32)
+
+#### const function (full)
+---- core/src/lib.rs
+pub fn double(x: i32) -> i32 { x * 2 }
+====
+pub const fn double(x: i32) -> i32 { let v = vec![x]; v[0] * 2 }
+
+#### method no longer matches its trait (full)
+---- core/src/lib.rs
+fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write
+====
+fn fmt(&self, f: &mut fmt::Formatter<'_>, n: u8) -> fmt::Result { write
+
+#### impl removed that others use (full)
+---- core/src/lib.rs
+impl fmt::Display for Point {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "<{},{}>", self.x, self.y) }
+}
+====
+
+
+#### derive removed that others use (full)
+---- core/src/lib.rs
+#[derive(Debug, Clone, PartialEq)]
+====
+#[derive(Clone)]
+
+#### bound added to a generic function (full)
+---- core/src/lib.rs
+pub fn largest<T: PartialOrd + Copy>(
+====
+pub fn largest<T: PartialOrd + Copy + Into<String>>(
+
+#### function made private (full)
+---- core/src/lib.rs
+pub fn double(x: i32)
+====
+fn double(x: i32)
+
+#### two files for one module (full)
+---- app/src/deep.rs
+
+====
+pub fn other() {}
+
+#### imported twice (full)
+---- core/src/lib.rs
+use std::fmt;
+====
+use std::fmt;
+use std::fmt;
+
+#### import removed that a child uses (full)
+---- core/src/lib.rs
+    use super::*;
+====
+
+
+#### public import removed that others use (full)
+---- app/src/deep/mod.rs
+pub use inner::e as five;
+====
+
+
+#### unused import removed (patched)
+---- app/src/lib.rs
+double(x), core
+====
+x * 2, core
+---- app/src/lib.rs
+use core_lib::{double, Point};
+====
+use core_lib::Point;
+
+#### macro makes the same twice (full)
+---- core/src/lib.rs
+    made!(t_made);
+====
+    made!(t_made);
+    made!(t_made);
+
+#### function there twice (full)
+---- core/src/lib.rs
+fn unused_helper() -> i32 { 5 }
+====
+fn unused_helper() -> i32 { 5 }
+fn unused_helper() -> i32 { 5 }
+
+#### only an unused import removed (patched)
+---- core/src/lib.rs
+use std::sync::Mutex;
+====
+
+
+#### async function (patched)
+---- core/src/lib.rs
+pub async fn later() -> i32 { double(2) }
+====
+pub async fn later() -> i32 { let w = 1; return double(2); 3 }
