@@ -100,6 +100,8 @@ fn main() -> ExitCode {
     let dir = store.join(format!("{name}{extra}"));
     std::fs::create_dir_all(&dir).expect("creating store dir");
     let _ = std::fs::remove_file(dir.join("args.json"));
+    let metrics = dir.join("metrics");
+    std::fs::create_dir_all(&metrics).expect("creating metrics dir");
 
     let original = args.clone();
     if !check {
@@ -108,7 +110,9 @@ fn main() -> ExitCode {
     let crate_name = name.clone();
     let mut cb = Host { dir: dir.clone(), name, is_exe, check };
     let run = || rustc_driver::catch_with_exit_code(|| rustc_driver::compiler_entrypoint(&args, &mut cb));
-    let Ok(code) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) else {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+    let _ = std::fs::remove_dir_all(&metrics);
+    let Ok(code) = result else {
         // The compiler crashed. If that was our doing, the project must still build.
         eprintln!("faster: `{crate_name}` cannot be prepared for patches, so it is built the normal way; please report the error above");
         return passthrough(&original);
@@ -242,6 +246,12 @@ impl Callbacks for Host {
     fn config(&mut self, config: &mut interface::Config) {
         // Short names in messages, as rustc itself prints them.
         config.opts.trimmed_def_paths = true;
+        // The metadata written for a program contains hashes that the compiler only
+        // makes when it needs them itself: in incremental builds, which a project,
+        // the user or cargo on a CI machine can turn off, or for these metrics.
+        if self.is_exe && config.opts.incremental.is_none() && config.opts.unstable_opts.metrics_dir.is_none() {
+            config.opts.unstable_opts.metrics_dir = Some(self.dir.join("metrics"));
+        }
         if !self.check {
             config.override_queries = Some(host_queries);
         }

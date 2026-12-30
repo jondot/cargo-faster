@@ -36,7 +36,7 @@ fn command(program: &str, dir: &Path) -> Command {
     let mut c = Command::new(program);
     c.current_dir(dir);
     // What the cargo that runs this test has set is not for the inner ones.
-    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("CARGO") && k != "CARGO_HOME" || k == "LD_LIBRARY_PATH" || k.starts_with("FASTER_")) {
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("CARGO") && k != "CARGO_HOME" && k != "CARGO_INCREMENTAL" || k == "LD_LIBRARY_PATH" || k.starts_with("FASTER_")) {
         c.env_remove(k);
     }
     c
@@ -216,6 +216,24 @@ fn order_of_tests() {
     assert!(o.code == 0 && ran(&o)[..2] == ["it", "core_lib"], "{}", o.text);
     let o = hot(&["--affected"]);
     assert!(o.code == 0 && ran(&o) == ["core_lib"] && o.text.contains("4 test programs without edited code not run"), "{}", o.text);
+}
+
+/// Projects, users and CI machines can turn incremental compilation off.
+#[test]
+fn without_incremental() {
+    let dir = project_as("edits", "without_incremental");
+    let hot = |cmd: &str| outcome(command(HOT, &dir).args(["faster", cmd, "--workspace"]).envs([("CARGO_INCREMENTAL", "0"), ("FASTER_NO_REBUILD", "1")]));
+    for cmd in ["test", "check"] {
+        let first = outcome(command(HOT, &dir).args(["faster", cmd, "--workspace"]).env("CARGO_INCREMENTAL", "0"));
+        assert!(first.code == 0 && !first.text.contains("cannot be"), "{}", first.text);
+        for file in ["core/src/lib.rs", "app/tests/it.rs"] {
+            let p = dir.join(file);
+            let t = std::fs::read_to_string(&p).unwrap();
+            std::fs::write(p, t.replacen("() {", "() { let _ = 1;", 1)).unwrap();
+            let o = hot(cmd);
+            assert!(o.code == 0, "{cmd} {file}: {}", o.text);
+        }
+    }
 }
 
 #[test]

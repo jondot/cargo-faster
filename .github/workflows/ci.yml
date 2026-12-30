@@ -5,6 +5,13 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Cargo turns this off on CI machines, people have it on.
+        incremental: [0, 1]
+    env:
+      CARGO_INCREMENTAL: ${{ matrix.incremental }}
     steps:
       - uses: actions/checkout@v4
       # rust-toolchain.toml names the compiler and the parts it needs.
