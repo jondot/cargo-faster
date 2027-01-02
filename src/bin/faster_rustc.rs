@@ -33,12 +33,13 @@ use rustc_session::Session;
 use rustc_lint::{Level, Lint};
 use rustc_hir::def_id::DefIdMap;
 use rustc_span::Symbol;
+use rustc_span::source_map::{FileLoader, RealFileLoader};
 use rustc_span::def_id::{CrateNum, DefId, DefIndex, LocalDefId, LocalModId, ModId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 #[path = "../envdiff.rs"]
@@ -98,8 +99,13 @@ fn main() -> ExitCode {
 
     let extra = codegen_opt(&args, "extra-filename").unwrap_or("").to_string();
     let dir = store.join(format!("{name}{extra}"));
+    // Other sets of options may have kept hard links to the last build of this
+    // crate. Nothing may be written into those files.
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("creating store dir");
-    let _ = std::fs::remove_file(dir.join("args.json"));
+    for old in [format!("{name}{extra}"), format!("lib{name}{extra}.rlib"), format!("lib{name}{extra}.rmeta")] {
+        let _ = std::fs::remove_file(Path::new(&out_dir).join(old));
+    }
     let metrics = dir.join("metrics");
     std::fs::create_dir_all(&metrics).expect("creating metrics dir");
 
@@ -108,7 +114,8 @@ fn main() -> ExitCode {
         prepare(&mut args, is_exe);
     }
     let crate_name = name.clone();
-    let mut cb = Host { dir: dir.clone(), name, is_exe, check };
+    let read = Arc::new(Mutex::new(Read::default()));
+    let mut cb = Host { dir: dir.clone(), name, is_exe, check, read: read.clone() };
     let run = || rustc_driver::catch_with_exit_code(|| rustc_driver::compiler_entrypoint(&args, &mut cb));
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
     let _ = std::fs::remove_dir_all(&metrics);
@@ -118,6 +125,9 @@ fn main() -> ExitCode {
         return passthrough(&original);
     };
     if code == ExitCode::SUCCESS {
+        let read = read.lock().unwrap();
+        let sources = read.code.difference(&read.data).map(|p| format!("{}\n", p.display()));
+        std::fs::write(dir.join("sources"), sources.collect::<String>()).expect("writing sources");
         let info = serde_json::json!({
             "args": original,
             "cwd": std::env::current_dir().unwrap(),
@@ -189,6 +199,33 @@ fn passthrough(args: &[String]) -> ExitCode {
 
 // ---------------------------------------------------------------- host mode
 
+/// The files that the compiler read.
+#[derive(Default)]
+struct Read {
+    code: BTreeSet<PathBuf>,
+    /// With `include_str!` and `include_bytes!`.
+    data: BTreeSet<PathBuf>,
+}
+
+struct Files(Arc<Mutex<Read>>);
+
+impl FileLoader for Files {
+    fn file_exists(&self, path: &Path) -> bool {
+        RealFileLoader.file_exists(path)
+    }
+    fn read_file(&self, path: &Path) -> std::io::Result<String> {
+        self.0.lock().unwrap().code.insert(path.into());
+        RealFileLoader.read_file(path)
+    }
+    fn read_binary_file(&self, path: &Path) -> std::io::Result<Arc<[u8]>> {
+        self.0.lock().unwrap().data.insert(path.into());
+        RealFileLoader.read_binary_file(path)
+    }
+    fn current_directory(&self) -> std::io::Result<PathBuf> {
+        RealFileLoader.current_directory()
+    }
+}
+
 const PASSES: &str = "-Cpasses=function(sroa,early-cse,simplifycfg),\
     cgscc(inline,function(sroa,early-cse<memssa>,simplifycfg,instcombine<no-verify-fixpoint>,simplifycfg))";
 
@@ -240,12 +277,14 @@ struct Host {
     name: String,
     is_exe: bool,
     check: bool,
+    read: Arc<Mutex<Read>>,
 }
 
 impl Callbacks for Host {
     fn config(&mut self, config: &mut interface::Config) {
         // Short names in messages, as rustc itself prints them.
         config.opts.trimmed_def_paths = true;
+        config.file_loader = Some(Box::new(Files(self.read.clone())));
         // The metadata written for a program contains hashes that the compiler only
         // makes when it needs them itself: in incremental builds, which a project,
         // the user or cargo on a CI machine can turn off, or for these metrics.

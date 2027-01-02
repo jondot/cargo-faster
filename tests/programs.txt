@@ -1,0 +1,89 @@
+
+#### library code of a program that tests start (patched)
+---- tool/src/lib.rs
+"hello {name}"
+====
+"good day {name}"
+
+#### the program itself (patched)
+---- tool/src/main.rs
+s + "!"
+====
+s + "?"
+
+#### the program and its library (patched)
+---- tool/src/main.rs
+s + "!"
+====
+s.to_uppercase() + "!"
+---- tool/src/lib.rs
+"hello {name}"
+====
+"{name} hello"
+
+#### the program and its test (patched)
+---- tool/src/main.rs
+s + "!"
+====
+s + "."
+---- tool/tests/cli.rs
+"hello you!\n"
+====
+"hello you.\n"
+
+#### only the test (patched)
+---- tool/tests/cli.rs
+"hello you!\n"
+====
+"hello you\n"
+
+#### new function in the program (patched)
+---- tool/src/main.rs
+fn main() {
+    let name = std::env::args().nth(1).unwrap();
+====
+fn twice(s: &str) -> String { s.repeat(2) }
+fn main() {
+    let name = twice(&std::env::args().nth(1).unwrap());
+
+#### the program stops with a panic (patched)
+---- tool/src/lib.rs
+format!("hello {name}")
+====
+if name == "me" { panic!("no") } else { format!("hello {name}") }
+
+#### a test that starts a program without the environment (full)
+---- clears/src/lib.rs
+"bare"
+====
+"naked"
+
+#### comment in code that is only read as text (full)
+---- tool/src/template.rs
+generated
+====
+made by a tool
+
+#### comment in a module that is also read as text (full)
+---- tool/src/shown.rs
+{ 0 }
+====
+{ 0 } // nothing
+
+#### new test file (full)
+---- tool/tests/more.rs
+
+====
+#[test]
+fn more() { assert_eq!(tool::greet("x"), "hello y"); }
+
+#### file that is no test (patched)
+---- tool/src/unused.rs
+
+====
+#[test]
+fn unused() { panic!() }
+---- tool/src/lib.rs
+"hello {name}"
+====
+"hi {name}"

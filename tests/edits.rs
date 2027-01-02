@@ -39,6 +39,8 @@ fn command(program: &str, dir: &Path) -> Command {
     for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("CARGO") && k != "CARGO_HOME" && k != "CARGO_INCREMENTAL" || k == "LD_LIBRARY_PATH" || k.starts_with("FASTER_")) {
         c.env_remove(k);
     }
+    // The user may have set one folder for all projects.
+    c.env("CARGO_TARGET_DIR", dir.join("target"));
     c
 }
 
@@ -135,59 +137,140 @@ fn edits() {
     same_results("edits", 16, include_str!("edits.txt"));
 }
 
+/// Programs that tests start get their patches too.
+#[test]
+fn programs() {
+    same_results("programs", 5, include_str!("programs.txt"));
+}
+
+/// A build with other options replaces crates that both sets of options use.
+/// Neither has to start again.
+#[test]
+fn two_sets_of_options() {
+    let dir = project_as("edits", "sets");
+    const ONE: &[&str] = &["test", "-p", "core-lib"];
+    const ALL: &[&str] = &["test", "--workspace"];
+    let hot = |args: &[&str], rebuild: bool| {
+        let mut c = command(HOT, &dir);
+        c.arg("faster").args(args);
+        if !rebuild {
+            c.env("FASTER_NO_REBUILD", "1");
+        }
+        outcome(&mut c)
+    };
+    let same = |args: &[&str]| {
+        let ours = hot(args, false);
+        let normal = outcome(command("cargo", &dir).args(args).args(["--tests", "--target-dir", "normal"]));
+        assert!(ours.code != 98 && (ours.code == 0) == (normal.code == 0) && ours.tests == normal.tests, "{}\n--- cargo test:\n{}", ours.text, normal.text);
+    };
+    let edit = |file: &str, old: &str, new: &str| {
+        let p = dir.join(file);
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(t.matches(old).count(), 1);
+        std::fs::write(p, t.replace(old, new)).unwrap();
+    };
+    assert_eq!(hot(ONE, true).code, 0);
+    assert_eq!(hot(ALL, true).code, 0);
+    same(ONE);
+    edit("core/src/pass.rs", "self.n + 3 }", "self.n + 7 }");
+    same(ALL);
+    same(ONE);
+    // Cargo builds the shared crate again, with code that is gone later.
+    edit("core/src/pass.rs", "self.n + 7 }", "self.n + 3 }");
+    edit("core/src/lib.rs", "y: i32 }", "y: i32 }\npub fn gone() -> i32 { 1 }");
+    std::fs::write(dir.join("app/tests/more.rs"), "#[test]\nfn more() {}\n").unwrap();
+    assert_eq!(hot(ALL, false).code, 98);
+    let o = hot(ALL, true);
+    assert!(o.code == 0 && o.tests.iter().any(|t| t.starts_with("test more ")), "{}", o.text);
+    same(ONE);
+    edit("core/src/lib.rs", "\npub fn gone() -> i32 { 1 }", "");
+    edit("core/src/pass.rs", "self.n + 3 }", "self.n + 5 }");
+    same(ONE);
+    same(ALL);
+    same(ONE);
+}
+
+/// What was not used for the longest time goes first.
+#[test]
+fn limited_space() {
+    let dir = project_as("edits", "space");
+    let hot = |args: &[&str], gb: &str| outcome(command(HOT, &dir).args(["faster", "test"]).args(args).env("FASTER_MAX_GB", gb));
+    let sessions = || std::fs::read_dir(dir.join("target/faster/.faster/sessions")).unwrap().count();
+    let first = hot(&["-p", "marks"], "100");
+    assert!(first.code == 0 && !first.text.contains("removed"), "{}", first.text);
+    assert_eq!(hot(&["-p", "core-lib"], "100").code, 0);
+    assert_eq!(sessions(), 2);
+    let last = hot(&["--workspace"], "0.000001");
+    assert!(last.code == 0 && last.text.contains("removed"), "{}", last.text);
+    assert_eq!(sessions(), 1);
+    // The last one is never touched.
+    let again = outcome(command(HOT, &dir).args(["faster", "test", "--workspace"]).env("FASTER_NO_REBUILD", "1"));
+    assert_eq!(again.code, 0, "{}", again.text);
+    assert_eq!(hot(&["-p", "marks"], "100").code, 0);
+}
+
 /// Edits pile up, so that patches of some crates are used again while others
 /// change. Then they are undone one by one.
-#[test]
-fn many_edits() {
-    for (name, text) in [("edits", include_str!("edits.txt")), ("traps", include_str!("traps.txt"))] {
-        let dir = project_as(name, &format!("many-{name}"));
-        let hot = |env: &[(&str, &str)]| {
-            outcome(command(HOT, &dir).args(["faster", "test", "--workspace", "--no-fail-fast"]).envs(env.iter().copied()))
-        };
-        assert_eq!(hot(&[]).code, 0);
-        let (mut undo, mut patched) = (Vec::new(), 0);
-        let mut same = |what: &str| {
-            let ours = hot(&[("FASTER_NO_REBUILD", "1")]);
-            if ours.code == 98 {
-                return false;
-            }
-            let normal = outcome(command("cargo", &dir).args(["test", "--workspace", "--no-fail-fast", "--tests", "--target-dir", "normal"]));
-            assert!((ours.code == 0) == (normal.code == 0) && ours.tests == normal.tests, "{what}: {}\n--- cargo test:\n{}", ours.text, normal.text);
-            patched += 1;
-            true
-        };
-        for case in cases(text).into_iter().filter(|c| c.patched) {
-            let old: Vec<_> = case.edits.iter().map(|e| (dir.join(e.0), std::fs::read_to_string(dir.join(e.0)).ok())).collect();
-            // Not one that breaks the build, or needs text that is gone.
-            if !case.edits.iter().zip(&old).all(|(e, o)| o.1.as_ref().map_or(e.1.is_empty(), |t| !e.1.is_empty() && t.matches(e.1).count() == 1)) {
-                continue;
-            }
-            for ((_, from, to), (path, _)) in case.edits.iter().zip(&old) {
-                let text = std::fs::read_to_string(path).unwrap_or_default();
-                std::fs::write(path, if from.is_empty() { to.to_string() } else { text.replacen(from, to, 1) }).unwrap();
-            }
-            let back = |old: &[(PathBuf, Option<String>)]| {
-                for (path, text) in old.iter().rev() {
-                    match text {
-                        Some(t) => std::fs::write(path, t).unwrap(),
-                        None => std::fs::remove_file(path).unwrap(),
-                    }
+fn many_edits(name: &str, text: &str, at_least: usize) {
+    let dir = project_as(name, &format!("many-{name}"));
+    let hot = |env: &[(&str, &str)]| {
+        outcome(command(HOT, &dir).args(["faster", "test", "--workspace", "--no-fail-fast"]).envs(env.iter().copied()))
+    };
+    assert_eq!(hot(&[]).code, 0);
+    let (mut undo, mut patched) = (Vec::new(), 0);
+    let mut same = |what: &str| {
+        let ours = hot(&[("FASTER_NO_REBUILD", "1")]);
+        if ours.code == 98 {
+            return false;
+        }
+        let normal = outcome(command("cargo", &dir).args(["test", "--workspace", "--no-fail-fast", "--tests", "--target-dir", "normal"]));
+        assert!((ours.code == 0) == (normal.code == 0) && ours.tests == normal.tests, "{what}: {}\n--- cargo test:\n{}", ours.text, normal.text);
+        patched += 1;
+        true
+    };
+    for case in cases(text).into_iter().filter(|c| c.patched) {
+        let old: Vec<_> = case.edits.iter().map(|e| (dir.join(e.0), std::fs::read_to_string(dir.join(e.0)).ok())).collect();
+        // Not one that breaks the build, or needs text that is gone.
+        if !case.edits.iter().zip(&old).all(|(e, o)| o.1.as_ref().map_or(e.1.is_empty(), |t| !e.1.is_empty() && t.matches(e.1).count() == 1)) {
+            continue;
+        }
+        for ((_, from, to), (path, _)) in case.edits.iter().zip(&old) {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            std::fs::write(path, if from.is_empty() { to.to_string() } else { text.replacen(from, to, 1) }).unwrap();
+        }
+        let back = |old: &[(PathBuf, Option<String>)]| {
+            for (path, text) in old.iter().rev() {
+                match text {
+                    Some(t) => std::fs::write(path, t).unwrap(),
+                    None => std::fs::remove_file(path).unwrap(),
                 }
-            };
-            let compiles = command("cargo", &dir).args(["check", "--workspace", "--tests", "--target-dir", "normal"]).output().unwrap().status.success();
-            if compiles && same(case.name) {
-                undo.push((case.name, old, back));
-            } else {
-                back(&old);
             }
-        }
-        for (name, old, back) in undo.into_iter().rev() {
+        };
+        let compiles = command("cargo", &dir).args(["check", "--workspace", "--tests", "--target-dir", "normal"]).output().unwrap().status.success();
+        if compiles && same(case.name) {
+            undo.push((case.name, old, back));
+        } else {
             back(&old);
-            assert!(same(&format!("undo {name}")), "undo {name}");
         }
-        println!("{name}: {patched} times the same");
-        assert!(patched > 20);
     }
+    for (name, old, back) in undo.into_iter().rev() {
+        back(&old);
+        assert!(same(&format!("undo {name}")), "undo {name}");
+    }
+    println!("{name}: {patched} times the same");
+    assert!(patched >= at_least);
+}
+#[test]
+fn many_edits_of_edits() {
+    many_edits("edits", include_str!("edits.txt"), 21);
+}
+#[test]
+fn many_edits_of_traps() {
+    many_edits("traps", include_str!("traps.txt"), 21);
+}
+#[test]
+fn many_edits_of_programs() {
+    many_edits("programs", include_str!("programs.txt"), 8);
 }
 
 #[test]

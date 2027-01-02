@@ -7,6 +7,7 @@ mod lints;
 mod patch;
 mod plan;
 mod session;
+mod space;
 mod watch;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -262,10 +263,15 @@ fn hot(args: Vec<String>, mode: Mode) -> Result<i32> {
             "first run with these options. Keep to the same options to stay fast; only the test filter may change".to_string()
         }
         None => "first run. Later ones compile only what you edit".to_string(),
-        Some(s) => match h.fast(&s)? {
-            Fast::Done(code) => return Ok(code),
-            Fast::Rebuild(why) => why,
-        },
+        Some(s) => {
+            // For `clean`, which removes what was not used for the longest time.
+            let used = std::fs::File::options().append(true).open(h.session_file())?;
+            used.set_modified(SystemTime::now())?;
+            match h.fast(&s)? {
+                Fast::Done(code) => return Ok(code),
+                Fast::Rebuild(why) => why,
+            }
+        }
     };
     let what = if mode == Mode::Check { "check" } else { "build" };
     if std::env::var_os("FASTER_NO_REBUILD").is_some() {
@@ -343,7 +349,7 @@ impl Hot {
         for e in std::fs::read_dir(&self.target)? {
             let e = e?;
             if e.file_name() == ".faster" {
-                for name in ["store", "sessions", "base"] {
+                for name in ["store", "sessions", "base", "keep"] {
                     let d = e.path().join(name);
                     if d.exists() {
                         std::fs::remove_dir_all(d)?;
@@ -359,13 +365,26 @@ impl Hot {
         std::fs::write(stamp, version)?;
         Ok(())
     }
+    fn clean(&self) {
+        if let Err(why) = space::clean(&self.target, &self.key) {
+            eprintln!("faster: old build files could not be removed: {why:#}");
+        }
+    }
     /// Exists once these tests were seen starting a program of the workspace.
     fn started(&self, s: &Session, e: &session::Exe) -> PathBuf {
         let id = e.crates.first().map_or("none", |c| &s.crates[*c].id);
         self.dir().join("started").join(id)
     }
+    /// May these tests start programs that do not get the patch?
+    fn unpatched_programs(&self, s: &Session, e: &session::Exe) -> bool {
+        e.runs_programs && e.programs.is_empty() || self.started(s, e).exists()
+    }
     fn session_file(&self) -> PathBuf {
         self.dir().join("sessions").join(format!("{}.json", self.key))
+    }
+    /// The crates of this session as they were built.
+    fn keep(&self) -> PathBuf {
+        self.dir().join("keep").join(&self.key)
     }
     fn base(&self) -> PathBuf {
         self.dir().join("base").join(&self.key)
@@ -411,9 +430,10 @@ impl Hot {
             .lines()
             .map(|l| Ok(serde_json::from_str(l)?))
             .collect::<Result<Vec<Run>>>()?;
-        let s = match session::collect(&self.target, &self.store, &self.base(), &self.cwd, runs.clone(), Vec::new(), started) {
+        let s = match session::collect(&self.target, &self.store, &self.base(), &self.keep(), &self.cwd, &self.cli.build, runs.clone(), Vec::new(), started) {
             Ok(s) => {
                 std::fs::write(self.session_file(), serde_json::to_vec(&s)?)?;
+                self.clean();
                 s
             }
             Err(why) => {
@@ -462,7 +482,7 @@ impl Hot {
             self.explain_failure();
             return Ok(status.code().unwrap_or(1));
         }
-        match session::collect(&self.target, &self.store, &self.base(), &self.cwd, Vec::new(), crates, started) {
+        match session::collect(&self.target, &self.store, &self.base(), &self.keep(), &self.cwd, &self.cli.build, Vec::new(), crates, started) {
             Ok(s) => {
                 std::fs::write(self.session_file(), serde_json::to_vec(&s)?)?;
                 let lists = s.crates.iter().map(|c| std::fs::read_to_string(self.store.join(&c.id).join("denied")).unwrap_or_default());
@@ -529,7 +549,7 @@ impl Hot {
     /// Lets the compiler itself say what is wrong with a file.
     fn syntax_error(&self, s: &Session, file: usize) -> Result<bool> {
         let Some(c) = s.crates.iter().find(|c| c.files.contains(&file)) else { return Ok(false) };
-        let rec = patch::Recorded::load(&self.store.join(&c.id))?;
+        let rec = patch::Recorded::load(&self.keep().join(&c.id))?;
         let path = &s.files[file].path;
         let shown = path.strip_prefix(&rec.cwd).unwrap_or(path);
         // Only parses the file and prints it again.
@@ -552,7 +572,7 @@ impl Hot {
     fn fast(&self, s: &Session) -> Result<Fast> {
         let t = Timer::new();
         let check = self.cli.mode == Mode::Check;
-        let changed = match s.changes(&self.store) {
+        let changed = match s.changes(&self.keep(), &self.cli.build) {
             Ok(c) => c,
             Err(why) => return Ok(Fast::Rebuild(why)),
         };
@@ -604,11 +624,11 @@ impl Hot {
                 None => Fast::Rebuild("the program could not be started".into()),
             });
         }
-        if s.exes.iter().any(|e| (e.runs_programs || self.started(s, e).exists()) && files.iter().any(|f| s.in_programs(e, *f))) {
+        if s.exes.iter().any(|e| self.unpatched_programs(s, e) && files.iter().any(|f| s.in_programs(e, *f))) {
             return Ok(Fast::Rebuild("edited code is used by a program that the tests start".into()));
         }
 
-        let plan = match plan::plan(s, &self.store, edited, check)? {
+        let plan = match plan::plan(s, &self.keep(), edited, check)? {
             Ok(p) => p,
             Err(why) => return Ok(Fast::Rebuild(why)),
         };
@@ -669,7 +689,7 @@ impl Hot {
             {
                 let own = s.exes[i].crates.first();
                 let harness = plan.jobs.iter().find(|j| Some(&j.krate) == own && j.tests.is_some()).map(|j| patch::harness_entry(j.krate));
-                let r = link::link(&s.exes[i].path, &objects, &plan.edits, harness).and_then(|l| {
+                let r = link::link(s.exes[i].file(), &objects, &plan.edits, harness).and_then(|l| {
                     let Some(l) = l else { return Ok(None) };
                     let p = work.join(format!("{i}.img"));
                     std::fs::write(&p, l.image)?;
@@ -767,10 +787,10 @@ impl Hot {
     /// patch could not be applied.
     fn become_program(&self, s: &Session, images: &BTreeMap<usize, PathBuf>) -> Result<Option<i32>> {
         let e = s.exes.first().context("cargo did not run a program")?;
-        let mut c = Command::new(&e.path);
+        let mut c = Command::new(e.file());
         c.args(&self.cli.test).current_dir(&e.cwd).envs(&e.env);
         if let Some(img) = images.get(&0) {
-            c.env("LD_PRELOAD", self.preload()).env("FASTER_SELF", e.path.canonicalize()?).env("FASTER_IMAGE", img);
+            c.env("LD_PRELOAD", self.preload()).env("FASTER_SELF", e.file().canonicalize()?).env("FASTER_IMAGE", img);
             // Once the program has started there is no way back.
             if c.env("FASTER_CHECK", "1").status()?.code() != Some(0) {
                 return Ok(None);
@@ -793,6 +813,20 @@ impl Hot {
         pre
     }
 
+    /// Tells the loader which patch belongs to each program that a test starts.
+    fn list_programs(&self, s: &Session, test: usize, images: &BTreeMap<usize, PathBuf>) -> Result<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        let mut list = String::new();
+        for i in &s.exes[test].programs {
+            let m = std::fs::metadata(&s.exes[*i].path)?;
+            let image = images.get(i).map(|p| p.display().to_string()).unwrap_or_default();
+            writeln!(list, "{} {} {image}", m.dev(), m.ino())?;
+        }
+        let path = self.dir().join("patch").join(&self.key).join(format!("{test}.programs"));
+        std::fs::write(&path, list)?;
+        Ok(path)
+    }
+
     /// Runs the test binaries the way cargo would. `None` if a patch could not
     /// be applied, or if tests started a program that has no patch.
     fn run(&self, s: &Session, images: &BTreeMap<usize, PathBuf>, edited: bool) -> Result<Option<i32>> {
@@ -803,11 +837,12 @@ impl Hot {
         let list = self.dir().join("failed").join(&self.key);
         let failed = std::fs::read_to_string(&list).unwrap_or_default();
         let mut failed: BTreeSet<String> = failed.lines().map(String::from).collect();
-        let mut order: Vec<usize> = (0..s.exes.len()).collect();
+        let mut order: Vec<usize> = (0..s.exes.len()).filter(|i| !s.exes[*i].program).collect();
+        let all = order.len();
         order.sort_by_key(|i| (!failed.contains(&*s.exes[*i].path.to_string_lossy()), !images.contains_key(i)));
         if self.cli.affected && edited {
-            order.retain(|i| images.contains_key(i));
-            let left = s.exes.len() - order.len();
+            order.retain(|i| images.contains_key(i) || s.exes[*i].programs.iter().any(|p| images.contains_key(p)));
+            let left = all - order.len();
             if left > 0 {
                 eprintln!("faster: {left} test program{} without edited code not run", if left == 1 { "" } else { "s" });
             }
@@ -816,23 +851,26 @@ impl Hot {
         for i in order {
             let e = &s.exes[i];
             let name = e.path.to_string_lossy().into_owned();
-            let mut c = Command::new(&e.path);
+            let mut c = Command::new(e.file());
             c.args(&e.args).args(&self.cli.test).current_dir(&e.cwd).envs(&e.env);
             let started = self.started(s, e);
             if edited {
-                c.env("LD_PRELOAD", self.preload()).env("FASTER_SELF", e.path.canonicalize()?).env("FASTER_STARTED", &started);
+                c.env("LD_PRELOAD", self.preload()).env("FASTER_SELF", e.file().canonicalize()?).env("FASTER_STARTED", &started);
                 let mut own = self.target.canonicalize()?.into_os_string();
                 own.push("/");
                 // Tests that were edited only themselves may start programs.
-                if !(e.runs_programs || started.exists()) {
+                if !self.unpatched_programs(s, e) {
                     c.env("FASTER_OWN", own);
+                    if !e.programs.is_empty() {
+                        c.env("FASTER_PROGRAMS", self.list_programs(s, i, images)?);
+                    }
                 }
                 if let Some(img) = images.get(&i) {
                     c.env("FASTER_IMAGE", img);
                 }
             }
             let known = started.exists();
-            if s.exes.len() > 1 {
+            if all > 1 {
                 eprintln!("     Running {}", show(&e.path));
             }
             let st = c.status().with_context(|| e.path.display().to_string())?;

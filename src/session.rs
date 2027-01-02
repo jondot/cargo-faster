@@ -17,6 +17,10 @@ pub struct Session {
     pub env: BTreeMap<String, Option<u64>>,
     pub crates: Vec<Crate>,
     pub exes: Vec<Exe>,
+    /// Files that cargo takes for programs and tests without being told.
+    targets: BTreeSet<PathBuf>,
+    /// The packages where a new one would count.
+    watched: Vec<PathBuf>,
 }
 
 type Listing = BTreeMap<PathBuf, Option<(i64, u64)>>;
@@ -53,7 +57,10 @@ pub struct Crate {
 
 #[derive(Serialize, Deserialize)]
 pub struct Exe {
+    /// Where cargo put it. A build with other options may replace it.
     pub path: PathBuf,
+    /// The same file, out of reach of other builds.
+    pub kept: PathBuf,
     pub stamp: Option<(i64, u64)>,
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -62,8 +69,38 @@ pub struct Exe {
     pub crates: Vec<usize>,
     /// An integration test: Cargo tells it where the package's programs are.
     pub integration: bool,
-    /// Tests that run the package's own programs, which are never patched.
+    /// Tests that run the package's own programs.
     pub runs_programs: bool,
+    /// These programs (in `exes`) get patches too. Empty if the tests may start
+    /// them in a way that loses the patch.
+    pub programs: Vec<usize>,
+    /// Not run itself, only started by tests.
+    pub program: bool,
+}
+
+impl Exe {
+    fn new(r: Run, crates: Vec<usize>) -> Exe {
+        Exe {
+            stamp: stat(&r.exe),
+            kept: r.exe.clone(),
+            path: r.exe,
+            args: r.args,
+            cwd: r.cwd,
+            env: r.env,
+            crates,
+            integration: false,
+            runs_programs: false,
+            programs: Vec::new(),
+            program: false,
+        }
+    }
+    fn replaced(&self) -> bool {
+        stat(&self.path) != self.stamp
+    }
+    /// The program as this session built it.
+    pub fn file(&self) -> &Path {
+        if self.replaced() { &self.kept } else { &self.path }
+    }
 }
 
 /// Written by the runner that stands in for each test binary.
@@ -205,13 +242,13 @@ pub fn env_hash(k: &str) -> Option<u64> {
 
 /// Just the programs, when nothing else could be found out.
 pub fn programs(runs: Vec<Run>) -> Session {
-    let exe = |r: Run| Exe { stamp: None, path: r.exe, args: r.args, cwd: r.cwd, env: r.env, crates: Vec::new(), integration: false, runs_programs: false };
+    let exe = |r: Run| Exe::new(r, Vec::new());
     Session { exes: runs.into_iter().map(exe).collect(), ..Session::default() }
 }
 
 /// `runs` are the programs that were built, or `crates` the names of all crates
 /// that were checked.
-pub fn collect(target: &Path, store: &Path, base: &Path, cwd: &Path, runs: Vec<Run>, crates: Vec<String>, started: SystemTime) -> Result<Session> {
+pub fn collect(target: &Path, store: &Path, base: &Path, keep: &Path, cwd: &Path, options: &[String], runs: Vec<Run>, crates: Vec<String>, started: SystemTime) -> Result<Session> {
     let started = started.duration_since(SystemTime::UNIX_EPOCH)?.as_nanos() as i64;
     let mut s = Session::default();
 
@@ -253,22 +290,43 @@ pub fn collect(target: &Path, store: &Path, base: &Path, cwd: &Path, runs: Vec<R
         from(&mut s, c)?;
     }
     let mut found = Vec::new();
-    for run in runs {
-        let mut first = run.exe.file_stem().context("the program has no name")?.to_string_lossy().into_owned();
-        if !store.join(&first).is_dir() {
-            // Cargo gives programs a second, shorter name.
-            let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-            let own = id(&run.exe);
-            let dep = infos.iter().find(|d| own.is_some() && id(&d.with_extension("")) == own);
-            let dep = dep.with_context(|| format!("cannot tell how {} was built", run.exe.display()))?;
-            first = dep.file_stem().unwrap().to_string_lossy().into_owned();
+    // The crate that a program was made from.
+    let crate_of = |exe: &Path| -> Result<String> {
+        let first = exe.file_stem().context("the program has no name")?.to_string_lossy().into_owned();
+        if store.join(&first).is_dir() {
+            return Ok(first);
         }
-        let crates = from(&mut s, first)?;
+        // Cargo gives programs a second, shorter name.
+        let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let own = id(exe);
+        let dep = infos.iter().find(|d| own.is_some() && id(&d.with_extension("")) == own);
+        let dep = dep.with_context(|| format!("cannot tell how {} was built", exe.display()))?;
+        Ok(dep.file_stem().unwrap().to_string_lossy().into_owned())
+    };
+    for run in runs {
+        let crates = from(&mut s, crate_of(&run.exe)?)?;
         found.push((run, crates));
     }
+    // The programs that cargo tells the tests about.
+    let mut programs: BTreeMap<PathBuf, Option<usize>> = BTreeMap::new();
+    let mut started_by: Vec<Vec<PathBuf>> = Vec::new();
     for (run, crates) in found {
-        let integration = crates.first().is_some_and(|i| recorded[*i].env.keys().any(|k| k.starts_with("CARGO_BIN_EXE_")));
-        s.exes.push(Exe { stamp: stat(&run.exe), path: run.exe, args: run.args, cwd: run.cwd, env: run.env, crates, integration, runs_programs: false });
+        let env = match crates.first() {
+            Some(i) => Recorded::load(&store.join(&s.crates[*i].id))?.env,
+            None => BTreeMap::new(),
+        };
+        let named: Vec<PathBuf> = env.iter().filter(|(k, _)| k.starts_with("CARGO_BIN_EXE_")).map(|(_, v)| v.into()).collect();
+        programs.extend(named.iter().map(|p| (p.clone(), None)));
+        s.exes.push(Exe { integration: !named.is_empty(), ..Exe::new(run, crates) });
+        started_by.push(named);
+    }
+    for (path, index) in &mut programs {
+        if let Ok(id) = crate_of(path) {
+            let crates = from(&mut s, id)?;
+            let run = Run { exe: path.clone(), args: Vec::new(), cwd: cwd.into(), env: BTreeMap::new() };
+            *index = Some(s.exes.len());
+            s.exes.push(Exe { program: true, ..Exe::new(run, crates) });
+        }
     }
 
     // Every source file that went into the build.
@@ -292,6 +350,12 @@ pub fn collect(target: &Path, store: &Path, base: &Path, cwd: &Path, runs: Vec<R
     vars.extend(["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"].map(String::from));
     let mut packages: BTreeSet<PathBuf> = BTreeSet::new();
     let mut scripts: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let sources: Vec<BTreeSet<PathBuf>> = s
+        .crates
+        .iter()
+        .zip(&recorded)
+        .map(|(c, r)| Ok(std::fs::read_to_string(store.join(&c.id).join("sources"))?.lines().map(|l| r.cwd.join(l)).collect()))
+        .collect::<Result<_>>()?;
     for d in &infos {
         let id = d.file_stem().unwrap().to_string_lossy().into_owned();
         let live = ids.get(&id).copied();
@@ -315,8 +379,9 @@ pub fn collect(target: &Path, store: &Path, base: &Path, cwd: &Path, runs: Vec<R
                     scripts.push((d.clone(), m.to_path_buf()));
                 }
             }
-            let rust = f.extension().is_some_and(|x| x == "rs");
-            let i = add(&mut s, f, live.is_some() && rust);
+            // Not what is read with `include_str!`, or by a macro.
+            let rust = f.extension().is_some_and(|x| x == "rs") && live.is_some_and(|c| sources[c].contains(&f));
+            let i = add(&mut s, f, rust);
             if let Some(c) = live {
                 s.crates[c].files.push(i);
             }
@@ -335,6 +400,18 @@ pub fn collect(target: &Path, store: &Path, base: &Path, cwd: &Path, runs: Vec<R
             add(&mut s, other, false);
         }
     }
+
+    // A package without a program or test so far may get its first one.
+    let roots: Vec<PathBuf> = recorded.iter().filter(|r| r.exe).filter_map(|r| r.root_file()).collect();
+    let named: Vec<&String> = options.windows(2).filter(|w| w[0] == "-p" || w[0] == "--package").map(|w| &w[1]).collect();
+    let watched = packages.iter().filter(|p| {
+        let p: &PathBuf = p;
+        let own = |r: &PathBuf| r.ancestors().skip(1).find(|a| a.join("Cargo.toml").exists()) == Some(p.as_path());
+        let manifest = || std::fs::read_to_string(p.join("Cargo.toml")).unwrap_or_default();
+        named.is_empty() || roots.iter().any(own) || named.iter().any(|n| manifest().contains(&format!("\"{n}\"")))
+    });
+    s.watched = watched.cloned().collect();
+    s.targets = s.watched.iter().flat_map(|p| targets(p)).collect();
 
     // Configuration that decides what is built.
     let mut config: BTreeSet<PathBuf> = packages.iter().map(|p| p.join("Cargo.toml")).collect();
@@ -385,15 +462,26 @@ pub fn collect(target: &Path, store: &Path, base: &Path, cwd: &Path, runs: Vec<R
     // Which tests start the package's programs? What this misses is noticed
     // when they do (see `guard` in loader.c).
     const HINTS: &[&str] = &["CARGO_BIN_EXE", "cargo_bin", "escargot", "trycmd", "snapbox"];
+    // Here the program may be another one, or may not get the patch.
+    const LOSES_PATCH: &[&str] = &["escargot", "trycmd", "snapbox", "env_clear", "LD_PRELOAD", "copy(", "hard_link"];
     let Session { files, crates, exes, .. } = &mut s;
-    for e in exes.iter_mut().filter(|e| e.integration) {
-        let sources: BTreeSet<usize> = e.crates.iter().flat_map(|c| crates[*c].files.iter().copied()).collect();
-        e.runs_programs = sources.iter().any(|f| {
-            let text = std::fs::read(&files[*f].path).unwrap_or_default();
-            let text = String::from_utf8_lossy(&text);
-            HINTS.iter().any(|h| text.contains(h))
-        });
+    for (e, named) in exes.iter_mut().zip(&started_by).filter(|(e, _)| e.integration) {
+        let has = |krate: &usize, words: &[&str]| {
+            crates[*krate].files.iter().any(|f| {
+                let text = std::fs::read(&files[*f].path).unwrap_or_default();
+                let text = String::from_utf8_lossy(&text);
+                words.iter().any(|w| text.contains(w))
+            })
+        };
+        let start: Vec<&usize> = e.crates.iter().filter(|c| has(c, HINTS)).collect();
+        e.runs_programs = !start.is_empty();
+        let all: Option<Vec<usize>> = named.iter().map(|p| programs[p]).collect();
+        if e.runs_programs && !start.into_iter().chain(e.crates.first()).any(|c| has(c, LOSES_PATCH)) {
+            e.programs = all.unwrap_or_default();
+        }
     }
+
+    keep_outputs(&mut s, &recorded, store, keep)?;
 
     // Keep the sources as they were built, to compare later edits against.
     let _ = std::fs::remove_dir_all(base);
@@ -406,13 +494,142 @@ pub fn collect(target: &Path, store: &Path, base: &Path, cwd: &Path, runs: Vec<R
     Ok(s)
 }
 
+/// What cargo would build in a package without being told, apart from
+/// what the manifest names.
+fn targets(package: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = ["src/lib.rs", "src/main.rs", "build.rs"].iter().map(|f| package.join(f)).collect();
+    for dir in ["src/bin", "tests", "examples", "benches"] {
+        for e in std::fs::read_dir(package.join(dir)).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if p.extension().is_some_and(|x| x == "rs") {
+                all.push(p);
+            } else {
+                all.push(p.join("main.rs"));
+            }
+        }
+    }
+    all.retain(|p| p.is_file());
+    all
+}
+
+/// Would cargo build this file of `targets` with these options?
+fn selected(file: &Path, options: &[String]) -> bool {
+    let has = |names: &[&str]| options.iter().any(|o| names.contains(&&**o));
+    let pattern = |name: &str| {
+        let value = |(i, o): (usize, &String)| {
+            if o == name { options.get(i + 1).cloned() } else { o.strip_prefix(name)?.strip_prefix('=').map(String::from) }
+        };
+        options.iter().enumerate().filter_map(value).any(|v| v.contains(['*', '?', '[']))
+    };
+    let dir = file.ancestors().skip(1).take(2).filter_map(|a| a.file_name()?.to_str());
+    for d in dir {
+        match d {
+            "tests" => return has(&["--tests", "--all-targets"]) || pattern("--test"),
+            "benches" => return has(&["--benches", "--all-targets"]) || pattern("--bench"),
+            "examples" => return has(&["--examples", "--all-targets"]) || pattern("--example"),
+            _ => {}
+        }
+    }
+    let only = ["--lib", "--bin", "--example", "--bench", "--examples", "--benches"];
+    file.ends_with("src/lib.rs") || file.ends_with("build.rs") || !has(&only) || has(&["--bins", "--tests", "--test", "--all-targets"])
+}
+
+fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    if std::fs::hard_link(from, to).is_err() {
+        std::fs::copy(from, to).with_context(|| format!("keeping {}", from.display()))?;
+        let times = std::fs::metadata(from)?.modified()?;
+        std::fs::File::options().append(true).open(to)?.set_modified(times)?;
+    }
+    Ok(())
+}
+
+/// Cargo and the store hold one build of each crate, and a build with other
+/// options may replace it. This session goes on with its own copies, which are
+/// hard links and take no space until then.
+fn keep_outputs(s: &mut Session, recorded: &[Recorded], store: &Path, keep: &Path) -> Result<()> {
+    let _ = std::fs::remove_dir_all(keep);
+    let out = |r: &Recorded| r.cwd.join(&r.out_dir);
+    let mut moved: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut shared: BTreeSet<PathBuf> = BTreeSet::new();
+    for (c, r) in s.crates.iter().zip(recorded) {
+        let to = keep.join(&c.id);
+        std::fs::create_dir_all(&to)?;
+        for e in std::fs::read_dir(store.join(&c.id))? {
+            let e = e?;
+            if e.file_type()?.is_file() && e.file_name() != "args.json" {
+                link_or_copy(&e.path(), &to.join(e.file_name()))?;
+            }
+        }
+        for name in ["rlib", "rmeta", "so"].map(|x| format!("lib{}.{x}", c.id)) {
+            let from = out(r).join(&name);
+            if !r.exe && from.exists() {
+                link_or_copy(&from, &to.join(name))?;
+            }
+        }
+        // Older layouts have one folder for all crates.
+        if out(r).ends_with("deps") {
+            shared.insert(to);
+        } else {
+            moved.insert(out(r), to);
+        }
+    }
+    let ids: HashSet<&str> = s.crates.iter().map(|c| &*c.id).collect();
+    let mut stamps = Vec::new();
+    for (c, r) in s.crates.iter().zip(recorded) {
+        let text = std::fs::read(store.join(&c.id).join("args.json"))?;
+        let mut v: serde_json::Value = serde_json::from_slice(&text)?;
+        let mut args: Vec<String> = r.args.clone();
+        for a in &mut args {
+            let (name, path) = match a.rsplit_once('=') {
+                Some((name, path)) if path.starts_with('/') => (name.to_string(), PathBuf::from(path)),
+                _ => continue,
+            };
+            if let Some(to) = moved.get(&path).filter(|_| name.ends_with("dependency")) {
+                *a = format!("{name}={}", to.display());
+            } else if let Some(id) = crate::patch::store_id(&path).filter(|id| ids.contains(id)) {
+                let to = keep.join(id).join(path.file_name().unwrap());
+                if to.exists() {
+                    *a = format!("{name}={}", to.display());
+                }
+            }
+        }
+        args.extend(shared.iter().map(|d| format!("-Ldependency={}", d.display())));
+        v["args"] = args.into();
+        let to = keep.join(&c.id);
+        v["out_dir"] = to.display().to_string().into();
+        std::fs::write(to.join("args.json"), v.to_string())?;
+        stamps.push(stat(&to.join("args.json")));
+    }
+    for (c, st) in s.crates.iter_mut().zip(stamps) {
+        c.stamp = st;
+    }
+    for (i, e) in s.exes.iter_mut().enumerate() {
+        let dir = keep.join("programs").join(i.to_string());
+        std::fs::create_dir_all(&dir)?;
+        e.kept = dir.join(e.path.file_name().context("the program has no name")?);
+        link_or_copy(&e.path, &e.kept)?;
+    }
+    Ok(())
+}
+
 impl Session {
     /// Files that changed since the build, or why patching cannot work.
-    pub fn changes(&self, store: &Path) -> Result<Vec<usize>, String> {
-        if self.exes.iter().any(|e| e.stamp.is_none() || stat(&e.path) != e.stamp)
-            || self.crates.iter().any(|c| c.stamp.is_none() || stat(&store.join(&c.id).join("args.json")) != c.stamp)
+    pub fn changes(&self, keep: &Path, options: &[String]) -> Result<Vec<usize>, String> {
+        let lost = |e: &Exe| {
+            // Tests look for other programs next to themselves.
+            e.stamp.is_none() || e.replaced() && (e.program || e.runs_programs || stat(&e.kept) != e.stamp)
+        };
+        if self.exes.iter().any(lost)
+            || self.crates.iter().any(|c| c.stamp.is_none() || stat(&keep.join(&c.id).join("args.json")) != c.stamp)
         {
             return Err("the saved build was replaced by another one".into());
+        }
+        let now = self.watched.iter().flat_map(|p| targets(p));
+        if let Some(f) = now.into_iter().find(|f| !self.targets.contains(f) && selected(f, options)) {
+            return Err(format!("{} is new", show(&f)));
         }
         let vars: BTreeSet<String> = std::env::vars().map(|v| v.0).filter(|k| is_config_var(k)).collect();
         if let Some(k) = vars.iter().find(|k| !self.env.contains_key(*k)) {

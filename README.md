@@ -60,11 +60,15 @@ is: `the edited code does not compile` is yours, `faster: error` is a limit of t
 and `full build needed` is normal.
 
 It builds in `target/faster`, apart from your normal builds, so the first run compiles
-everything once more and needs the disk space for it. Delete `target/faster` whenever
-you like.
+everything once more and needs the disk space for it. Above 15 GB, a full build removes
+what was not used for the longest time. Delete `target/faster` whenever you like.
+
+Each set of options (`-p`, `--features`, ..) has its own saved build. The first run with
+new options is a full build; after that you can go back and forth between them.
 
 * `FASTER_VERBOSE=1` shows timings and what was patched.
 * `FASTER_NO_REBUILD=1` stops with exit code 98 where a full build would start.
+* `FASTER_MAX_GB=30` sets another limit for `target/faster`, `0` none.
 * `FASTER_NO_OPT=1` builds without the light optimization that is on by default.
 
 ## With Claude Code and other coding agents
@@ -120,6 +124,7 @@ project there may be little to gain.
   compiled again too, also in other crates
 * new types, traits, `impl` blocks and module files; changed constants and statics
 * tests: new, changed, renamed, removed; `#[tokio::test]`, `#[rstest]`, `#[serial]`
+* programs of the package that its tests start with `CARGO_BIN_EXE_..`
 
 ## What causes a full build
 
@@ -130,6 +135,9 @@ project there may be little to gain.
 * code inside a macro call, such as Tokio's `cfg_rt! { .. }`
 * `Cargo.toml`, `Cargo.lock`, build scripts and their inputs, embedded files
   (`include_str!`, templates), environment variables that the build reads
+* a new file in `tests/`, `examples/`, `benches/` or `src/bin/`
+* tests that start a program in a way that could lose the patch: without the
+  environment, or from a copy
 * a change that much other code depends on, or that could alter the meaning of code
   you did not touch
 
@@ -168,6 +176,7 @@ addresses, and the old functions jump to the new ones.
 | `src/bin/faster_rustc.rs` | the compiler driver |
 | `src/session.rs` | full builds, and noticing when one is out of date |
 | `src/diff.rs`, `src/plan.rs` | what changed, and what must be compiled for it |
+| `src/space.rs` | keeps `target/faster` below its limit |
 | `src/lints.rs` | warnings and lints in `check` |
 | `src/patch.rs`, `src/link.rs` | compiles and links the patch |
 | `src/init.rs` | the guide and the reminder for coding agents |

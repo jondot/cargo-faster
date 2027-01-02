@@ -24,15 +24,46 @@ struct header {
 struct redirect { uint64_t from, to; };
 struct import { uint64_t slot, name_off; };
 
+// Set in a program that a test started. Another process cannot see why it
+// failed, so it leaves the same note as a program without a patch.
+static const char *note_of_program;
+
 static void die(const char *what) {
+    if (note_of_program) {
+        int fd = open(note_of_program, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+        if (fd >= 0) close(fd);
+    }
     fprintf(stderr, "cargo-faster loader: %s; refusing to run unpatched code\n", what);
     _exit(97);
+}
+
+// The image of this program, if the tests have a list of those they start.
+// Returns 0 if it is not in the list; an empty path means that no edit is in it.
+static int find_program(const char *list, char *image, size_t size) {
+    struct stat exe;
+    FILE *f = fopen(list, "re");
+    if (!f) return 0;
+    int found = 0;
+    char line[4200];
+    if (!stat("/proc/self/exe", &exe))
+        while (!found && fgets(line, sizeof line, f)) {
+            unsigned long long dev, ino;
+            int at = 0;
+            if (sscanf(line, "%llu %llu%n", &dev, &ino, &at) < 2 || dev != exe.st_dev || ino != exe.st_ino) continue;
+            line[strcspn(line, "\n")] = 0;
+            at += line[at] == ' ';
+            snprintf(image, size, "%s", line + at);
+            found = 1;
+        }
+    fclose(f);
+    return found;
 }
 
 // The tests started another program of the workspace. It may contain the old
 // version of an edited function: leave a note and stop. Without a note to
 // leave (`cargo faster run`) only say so.
-static void guard(void) {
+static void guard(const char **image) {
+    static char found[4200];
     const char *own = getenv("FASTER_OWN"), *self = getenv("FASTER_SELF"), *note = getenv("FASTER_STARTED");
     if (!own || !self) return;
     char exe[4096];
@@ -40,6 +71,12 @@ static void guard(void) {
     if (n <= 0) return;
     exe[n] = 0;
     if (strncmp(exe, own, strlen(own)) || !strcmp(exe, self)) return;
+    const char *list = getenv("FASTER_PROGRAMS");
+    if (list && find_program(list, found, sizeof found)) {
+        *image = *found ? found : 0;
+        note_of_program = note;
+        return;
+    }
     if (!note) {
         fprintf(stderr, "faster: note: %s may contain old versions of edited code\n", exe);
         return;
@@ -53,8 +90,8 @@ static void guard(void) {
 __attribute__((constructor)) static void hot_load(void) {
     // Try the patch, but do not start the program.
     int check = getenv("FASTER_CHECK") != 0;
-    if (!check) guard();
     const char *path = getenv("FASTER_IMAGE");
+    if (!check) guard(&path);
     if (!path) return;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) die("cannot open patch image");
